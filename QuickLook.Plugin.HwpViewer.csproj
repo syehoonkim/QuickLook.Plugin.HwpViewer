@@ -14,6 +14,7 @@
     <GenerateTargetFrameworkAttribute>false</GenerateTargetFrameworkAttribute>
     <DebugType>full</DebugType>
     <CodeAnalysisRuleSet>MinimumRecommendedRules.ruleset</CodeAnalysisRuleSet>
+    <DefaultItemExcludes>$(DefaultItemExcludes);external\**\*</DefaultItemExcludes>
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(Configuration)' == 'Debug'">
@@ -33,9 +34,6 @@
     <EmbeddedResource Remove="QuickLook.Common\**" />
     <None Remove="QuickLook.Common\**" />
     <Page Remove="QuickLook.Common\**" />
-    <Compile Remove="external\**\*.cs" />
-    <None Remove="external\**\*" />
-    <Content Remove="external\**\*" />
   </ItemGroup>
 
   <ItemGroup>
