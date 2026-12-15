@@ -1,0 +1,165 @@
+:root {
+  color-scheme: light;
+  background: #f0f0f0;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  min-height: 100%;
+  box-sizing: border-box;
+  background: #f0f0f0;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: inherit;
+}
+
+html {
+  scrollbar-gutter: stable;
+  overflow-anchor: none;
+}
+
+/* Fractional Windows display scaling can round a fitted page up by one pixel. */
+html:has(#viewer-root[data-mode="width"], #viewer-root[data-mode="page"]) {
+  overflow-x: hidden;
+}
+
+#viewer-root {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: max-content;
+  min-width: 100%;
+  padding: 12px;
+  gap: 12px;
+}
+
+.page {
+  flex: none;
+  width: var(--fit-width);
+  overflow: hidden;
+  background: white;
+
+  /* aspect-ratio keeps the page in place even when its bitmap is released. */
+  content-visibility: auto;
+  contain: size layout paint style;
+}
+
+#viewer-root[data-mode="manual"] .page {
+  width: calc(var(--native-width) * var(--zoom));
+}
+
+#viewer-root[data-mode="page"] {
+  gap: 24px;
+}
+
+#viewer-root[data-mode="page"] .page {
+  width: min(var(--fit-width), calc(var(--fit-height) / var(--ratio)));
+  margin-block: max(0px, calc((var(--fit-height) - var(--fit-width) * var(--ratio)) / 2));
+}
+
+.page canvas,
+.page svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.page-status {
+  display: grid;
+  place-items: center;
+  min-height: 160px;
+  color: #666;
+  font: 13px/1.4 system-ui, sans-serif;
+}
+
+.viewer-error {
+  max-width: calc(100vw - 80px);
+  overflow-wrap: anywhere;
+  margin: 16px;
+  padding: 16px;
+  color: #a40000;
+  background: #fff;
+  border: 1px solid #d8b4b4;
+  white-space: pre-wrap;
+  font: 13px/1.5 system-ui, sans-serif;
+}
+
+#view-controls:not([hidden]) {
+  position: fixed;
+  left: 50%;
+  bottom: 16px;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 5px;
+  border: 1px solid #ffffff26;
+  border-radius: 13px;
+  color: white;
+  background: rgb(31 34 40 / 93%);
+  box-shadow: 0 3px 14px #0003;
+  user-select: none;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 150ms;
+}
+
+#view-controls:is(.shown, :hover, :has(:focus-visible)) {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+#view-controls button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 32px;
+  height: 32px;
+  padding: 0 7px;
+  background: transparent;
+  border: 0;
+  border-radius: 8px;
+  color: inherit;
+  white-space: nowrap;
+  font: 500 12px/1 "Segoe UI", "Malgun Gothic", sans-serif;
+  cursor: pointer;
+}
+
+#view-controls #zoom-reset {
+  width: 52px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+#view-controls svg {
+  width: 18px;
+  height: 18px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+#view-controls .separator {
+  height: 18px;
+  width: 1px;
+  background: #ffffff45;
+  margin: 0 4px;
+}
+
+#view-controls button:hover:enabled { background: #ffffff24; }
+#view-controls button[aria-pressed="true"] { color: #a5daff; background: #359fff38; }
+#view-controls button:focus-visible { outline: 2px solid #a5daff; }
+#view-controls button:disabled { opacity: 0.35; cursor: default; }
+
+@media (max-width: 375px) {
+  #view-controls button span { display: none; }
+}

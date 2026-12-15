@@ -28,18 +28,17 @@ jobs:
       GIT_LFS_SKIP_SMUDGE: "1"
 
     outputs:
-      changed: ${{ steps.changes.outputs.changed }}
-      plugin_version: ${{ steps.version.outputs.plugin_version }}
-      rhwp_tag: ${{ steps.rhwp_check.outputs.rhwp_tag }}
-      rhwp_rev: ${{ steps.rhwp_check.outputs.latest_rev }}
+      plugin_version: ${{ steps.version.outputs.plugin_version || steps.retry.outputs.plugin_version || inputs.release_version }}
 
     steps:
       - name: Manual release mode
         if: github.event_name == 'workflow_dispatch' && inputs.release_version != ''
         shell: bash
+        env:
+          VERSION: ${{ inputs.release_version }}
         run: |
-          echo "Manual release mode for existing tag: ${{ inputs.release_version }}"
-          echo "Skipping rhwp update detection and mutation steps."
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid version"; exit 1; }
+          echo "Manual release mode for existing tag: $VERSION"
 
       - name: Checkout repository with tags
         if: github.event_name != 'workflow_dispatch' || inputs.release_version == ''
@@ -90,7 +89,7 @@ jobs:
 
           git -C external/rhwp fetch --tags origin
 
-          RHWP_TAG="$(git -C external/rhwp tag --sort=-v:refname | head -n 1)"
+          RHWP_TAG="$(git -C external/rhwp tag --sort=-v:refname | sed -nE '/^v?[0-9]+\.[0-9]+\.[0-9]+$/p' | sed -n '1p')"
 
           if [ -z "$RHWP_TAG" ]; then
             echo "No rhwp tag found."
@@ -113,6 +112,27 @@ jobs:
           else
             echo "updated=true" >> "$GITHUB_OUTPUT"
             echo "new rhwp revision detected."
+          fi
+
+      # A failed Windows job can leave the update commit and tag without a package.
+      - name: Retry an unpublished automated update
+        id: retry
+        if: steps.rhwp_check.outputs.updated == 'false'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RHWP_TAG: ${{ steps.rhwp_check.outputs.rhwp_tag }}
+        run: |
+          set -euo pipefail
+          [[ "$(git log -1 --format=%s)" == "Update rhwp to $RHWP_TAG" ]] || exit 0
+          version="$(git tag --points-at HEAD --sort=-v:refname | sed -nE '/^[0-9]+\.[0-9]+\.[0-9]+$/p' | sed -n '1p')"
+          [[ -n "$version" ]] || exit 0
+          published="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '
+            .[] | select(.draft == false) | .tag_name as $tag | .assets[]
+            | select(.name == "QuickLook.Plugin.HwpViewer.qlplugin" and .size > 0) | $tag')"
+          if ! grep -Fxq "$version" <<< "$published"; then
+            echo "Retrying release $version"
+            echo "plugin_version=$version" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Update rhwp submodule to latest tag
@@ -181,7 +201,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          LAST_TAG="$(git tag --list '[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1)"
+          LAST_TAG="$(git tag --sort=-v:refname | sed -nE '/^[0-9]+\.[0-9]+\.[0-9]+$/p' | sed -n '1p')"
 
           if [ -z "$LAST_TAG" ]; then
             NEXT_TAG="0.0.1"
@@ -217,41 +237,23 @@ jobs:
 
           git tag "${{ steps.version.outputs.plugin_version }}"
 
-          git push origin HEAD
-          git push origin "${{ steps.version.outputs.plugin_version }}"
+          git push --atomic origin HEAD "refs/tags/${{ steps.version.outputs.plugin_version }}"
 
   build-and-release:
     name: Build plugin, pack qlplugin, and create release
     needs: update-rhwp
-    if: needs.update-rhwp.outputs.changed == 'true' || (github.event_name == 'workflow_dispatch' && inputs.release_version != '')
+    if: needs.update-rhwp.outputs.plugin_version != ''
     runs-on: windows-latest
 
     env:
       GIT_LFS_SKIP_SMUDGE: "1"
+      RELEASE_VERSION: ${{ needs.update-rhwp.outputs.plugin_version }}
 
     steps:
-      - name: Resolve release version
-        id: release_version
-        shell: pwsh
-        run: |
-          if ("${{ github.event_name }}" -eq "workflow_dispatch" -and "${{ inputs.release_version }}" -ne "") {
-            $version = "${{ inputs.release_version }}"
-          }
-          else {
-            $version = "${{ needs.update-rhwp.outputs.plugin_version }}"
-          }
-
-          if ([string]::IsNullOrWhiteSpace($version)) {
-            throw "Release version could not be resolved."
-          }
-
-          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          Write-Host "Release version: $version"
-
       - name: Checkout plugin version tag
         uses: actions/checkout@v6
         with:
-          ref: ${{ steps.release_version.outputs.version }}
+          ref: refs/tags/${{ env.RELEASE_VERSION }}
           submodules: false
           fetch-depth: 0
           lfs: false
@@ -315,6 +317,11 @@ jobs:
         run: |
           msbuild QuickLook.Plugin.HwpViewer.sln /p:Configuration=Release /p:Platform="Any CPU"
 
+      - name: Test HWP and HWPX rendering
+        if: hashFiles('Scripts/test-viewer.mjs') != ''
+        shell: pwsh
+        run: node ./Scripts/test-viewer.mjs
+
       - name: Pack qlplugin
         shell: pwsh
         working-directory: ./Scripts
@@ -336,10 +343,14 @@ jobs:
 
           Write-Host "Package size: $size bytes"
 
+      - name: Check packaged viewer and installation paths
+        if: hashFiles('Scripts/test-package.ps1') != ''
+        shell: pwsh
+        run: ./Scripts/test-package.ps1 -ExpectedVersion $env:RELEASE_VERSION
+
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_VERSION: ${{ steps.release_version.outputs.version }}
           RHWP_TAG: ${{ steps.bundled_rhwp.outputs.rhwp_tag }}
           RHWP_REV: ${{ steps.bundled_rhwp.outputs.rhwp_rev }}
         shell: bash
@@ -351,9 +362,13 @@ jobs:
             gh release upload "$RELEASE_VERSION" \
               "QuickLook.Plugin.HwpViewer.qlplugin" \
               --clobber
+            if [[ "$(gh release view "$RELEASE_VERSION" --json isDraft --jq '.isDraft')" == true ]]; then
+              gh release edit "$RELEASE_VERSION" --draft=false
+            fi
           else
             gh release create "$RELEASE_VERSION" \
               "QuickLook.Plugin.HwpViewer.qlplugin" \
+              --verify-tag \
               --title "QuickLook.Plugin.HwpViewer $RELEASE_VERSION" \
               --notes "Bundled rhwp tag: $RHWP_TAG
           Bundled rhwp revision: $RHWP_REV"

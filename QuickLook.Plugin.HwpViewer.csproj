@@ -37,8 +37,11 @@
   </ItemGroup>
 
   <ItemGroup>
-    <None Include="QuickLook.Plugin.Metadata.Base.config" />
-    <None Include="QuickLook.Plugin.Metadata.config">
+    <None Update="QuickLook.Plugin.Metadata.Base.config" Condition="!Exists('QuickLook.Plugin.Metadata.config')">
+      <TargetPath>QuickLook.Plugin.Metadata.config</TargetPath>
+      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+    </None>
+    <None Update="QuickLook.Plugin.Metadata.config">
       <CopyToOutputDirectory>Always</CopyToOutputDirectory>
     </None>
   </ItemGroup>
@@ -51,14 +54,19 @@
   </ItemGroup>
 
   <ItemGroup>
-    <None Update="index.html">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </None>
-    <None Update="rhwp.js">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </None>
-    <None Update="rhwp_bg.wasm">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </None>
+    <ViewerAsset Include="index.html;viewer.css;viewer.js;rhwp.js;rhwp_bg.wasm" />
+    <None Update="@(ViewerAsset)" CopyToOutputDirectory="PreserveNewest" />
+    <EmbeddedResource Include="$(IntermediateOutputPath)Viewer.assets" LogicalName="Viewer.assets" />
   </ItemGroup>
+
+  <!-- Bind the web files to this DLL, including local builds with identical version numbers. -->
+  <Target Name="GenerateViewerManifest" BeforeTargets="PrepareForBuild">
+    <MakeDir Directories="$(IntermediateOutputPath)" />
+    <GetFileHash Files="@(ViewerAsset)" Algorithm="SHA256">
+      <Output TaskParameter="Items" ItemName="HashedViewerAsset" />
+    </GetFileHash>
+    <WriteLinesToFile File="$(IntermediateOutputPath)Viewer.assets"
+                      Lines="@(HashedViewerAsset->'%(FileHash) %(Identity)')"
+                      Overwrite="true" WriteOnlyWhenDifferent="true" />
+  </Target>
 </Project>

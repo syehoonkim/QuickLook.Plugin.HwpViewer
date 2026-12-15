@@ -1,5 +1,9 @@
-Remove-Item ..\QuickLook.Plugin.HwpViewer.qlplugin -ErrorAction SilentlyContinue
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$output = Join-Path $root 'bin\Release'
+$package = Join-Path $root 'QuickLook.Plugin.HwpViewer.qlplugin'
+$zip = Join-Path $root ("HwpViewer-" + [guid]::NewGuid().ToString('N') + ".zip")
 
-$files = Get-ChildItem -Path ..\bin\Release\ -Exclude *.pdb,*.xml
-Compress-Archive $files ..\QuickLook.Plugin.HwpViewer.zip
-Move-Item ..\QuickLook.Plugin.HwpViewer.zip ..\QuickLook.Plugin.HwpViewer.qlplugin
+$files = Get-ChildItem -LiteralPath $output | Where-Object { $_.Extension -notin '.pdb', '.xml' }
+Compress-Archive -LiteralPath $files.FullName -DestinationPath $zip
+Move-Item -LiteralPath $zip -Destination $package -Force

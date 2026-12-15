@@ -1,8 +1,10 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Threading;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.Wpf;
@@ -16,15 +18,13 @@ namespace QuickLook.Plugin.Hwp
     {
         public int Priority => 0;
 
-        private static readonly Lazy<string> SharedWebRoot =
-            new Lazy<string>(ResolveWebRoot);
+        // WebView2 and the shared environment are accessed on the UI dispatcher.
+        private static Task<CoreWebView2Environment> _environmentTask;
 
-        private static readonly Lazy<Task<CoreWebView2Environment>> SharedEnvironmentTask =
-            new Lazy<Task<CoreWebView2Environment>>(
-                () => CoreWebView2Environment.CreateAsync()
-            );
-
+        private int _generation;
         private WebView2 _viewer;
+        private DispatcherTimer _loadTimer;
+        private DocumentResource _document;
 
         private sealed class HostMessage
         {
@@ -67,353 +67,246 @@ namespace QuickLook.Plugin.Hwp
 
         public void View(string path, ContextObject context)
         {
-            var dispatcher =
-                Application.Current?.Dispatcher ??
-                Dispatcher.CurrentDispatcher;
-
+            // Invalidate even callbacks that are still waiting in the dispatcher queue.
+            int generation = Interlocked.Increment(ref _generation);
+            var dispatcher = Application.Current?.Dispatcher ?? Dispatcher.CurrentDispatcher;
             dispatcher.InvokeAsync(async () =>
             {
+                if (generation != Volatile.Read(ref _generation))
+                    return;
+
+                DisposeViewer();
+                WebView2 viewer = null;
+                bool IsCurrent() => generation == Volatile.Read(ref _generation) &&
+                                    ReferenceEquals(_viewer, viewer);
+
+                void Fail(string message, Exception error = null)
+                {
+                    if (!IsCurrent())
+                        return;
+
+                    Debug.WriteLine($"[QuickLook.Hwp] {message} {error}");
+                    StopLoadTimer();
+                    _document?.Dispose();
+                    _viewer = null;
+                    // Release the control after the current WebView2 callback returns.
+                    if (viewer != null)
+                        dispatcher.InvokeAsync(viewer.Dispose);
+
+                    context.ViewerContent = new TextBlock
+                    {
+                        Text = message,
+                        TextWrapping = TextWrapping.Wrap,
+                        Margin = new Thickness(16)
+                    };
+                    context.IsBusy = false;
+                }
+
                 try
                 {
-                    var viewer = new WebView2
+                    viewer = new WebView2
                     {
                         HorizontalAlignment = HorizontalAlignment.Stretch,
-                        VerticalAlignment = VerticalAlignment.Stretch,
+                        VerticalAlignment = VerticalAlignment.Stretch
                     };
-
                     _viewer = viewer;
                     context.ViewerContent = viewer;
                     context.Title = Path.GetFileName(path);
 
-                    viewer.SizeChanged += (_, e) =>
+                    if (_environmentTask == null || _environmentTask.IsFaulted || _environmentTask.IsCanceled)
+                        _environmentTask = CoreWebView2Environment.CreateAsync();
+
+                    var environmentTask = _environmentTask;
+                    bool loadRequested = false;
+                    _loadTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(30) };
+                    _loadTimer.Tick += (_, e) =>
                     {
-                        if (!ReferenceEquals(_viewer, viewer) ||
-                            viewer.CoreWebView2 == null ||
-                            e.NewSize.Width <= 0 ||
-                            e.NewSize.Height <= 0)
-                        {
+                        if (!IsCurrent())
                             return;
-                        }
 
-                        viewer.CoreWebView2.PostWebMessageAsJson(
-                            JsonConvert.SerializeObject(
-                                new { type = "host-resize" }
-                            )
-                        );
+                        if (!environmentTask.IsCompleted && ReferenceEquals(environmentTask, _environmentTask))
+                            _environmentTask = null;
+
+                        Fail(loadRequested
+                            ? "문서 로드 시간이 초과되었습니다. 문서를 다시 열어 주세요."
+                            : "미리보기 초기화 시간이 초과되었습니다. 문서를 다시 열어 주세요.");
                     };
+                    _loadTimer.Start();
 
-                    CoreWebView2Environment environment =
-                        await SharedEnvironmentTask.Value;
+                    // Verify installation files off the UI thread while WebView2 starts.
+                    var rootTask = Task.Run(ViewerAssets.Resolve);
+                    try
+                    {
+                        await Task.WhenAll(rootTask, environmentTask);
+                    }
+                    catch when (rootTask.IsFaulted)
+                    {
+                        var error = rootTask.Exception.GetBaseException();
+                        Fail(error.Message + "\nHWP 플러그인을 다시 설치해 주세요.", error);
+                        return;
+                    }
+                    var environment = await environmentTask;
+                    if (!IsCurrent())
+                        return;
 
                     await viewer.EnsureCoreWebView2Async(environment);
+                    if (!IsCurrent())
+                        return;
 
-                    const string appHost = "app";
+                    var core = viewer.CoreWebView2;
+                    // Zoom the document only. Keep the WebView and its controls at 100%.
+                    core.Settings.IsZoomControlEnabled = false;
+                    core.Settings.IsPinchZoomEnabled = false;
+                    _document = new DocumentResource();
                     const string hwpHost = "hwp-resource.local";
+                    string hwpUrl = $"https://{hwpHost}/__current_hwp__?id={Guid.NewGuid():N}";
 
-                    string requestId = Guid.NewGuid().ToString("N");
-                    string hwpUrl =
-                        $"https://{hwpHost}/__current_hwp__?id={requestId}";
-
-                    bool loadRequested = false;
-
-                    viewer.CoreWebView2.WebMessageReceived += async (_, e) =>
+                    core.WebMessageReceived += (_, e) =>
                     {
-                        if (!ReferenceEquals(_viewer, viewer))
-                        {
+                        if (!IsCurrent())
                             return;
-                        }
 
                         HostMessage message;
-
                         try
                         {
-                            message =
-                                JsonConvert.DeserializeObject<HostMessage>(
-                                    e.WebMessageAsJson
-                                );
+                            message = JsonConvert.DeserializeObject<HostMessage>(e.WebMessageAsJson);
                         }
-                        catch (Exception ex)
+                        catch (JsonException ex)
                         {
-                            Debug.WriteLine(
-                                $"[QuickLook.Hwp] Invalid host message: {ex}"
-                            );
+                            Debug.WriteLine($"[QuickLook.Hwp] Invalid host message: {ex}");
                             return;
                         }
 
-                        if (message?.type == null)
-                        {
-                            return;
-                        }
-
-                        switch (message.type)
+                        switch (message?.type)
                         {
                             case "viewer-ready":
                                 if (loadRequested)
-                                {
                                     return;
-                                }
 
                                 loadRequested = true;
-
+                                // Parsing a large document may take longer than WebView2 startup.
+                                _loadTimer.Interval = TimeSpan.FromMinutes(2);
                                 try
                                 {
-                                    string script =
-                                        $"window.loadHwpFromUrl(" +
-                                        $"{JsonConvert.SerializeObject(hwpUrl)}" +
-                                        ");";
-
-                                    await viewer.ExecuteScriptAsync(script);
-
-                                    viewer.CoreWebView2.PostWebMessageAsJson(
-                                        JsonConvert.SerializeObject(
-                                            new { type = "host-resize" }
-                                        )
-                                    );
+                                    core.PostWebMessageAsJson(JsonConvert.SerializeObject(
+                                        new { type = "load-document", url = hwpUrl }));
                                 }
                                 catch (Exception ex)
                                 {
-                                    loadRequested = false;
-                                    context.IsBusy = false;
-
-                                    Debug.WriteLine(
-                                        $"[QuickLook.Hwp] Load invocation failed: {ex}"
-                                    );
+                                    Fail("미리보기에 문서를 전달하지 못했습니다.", ex);
                                 }
+                                break;
 
+                            case "document-read":
+                                _document?.Dispose();
                                 break;
 
                             case "load-complete":
-                                Debug.WriteLine(
-                                    $"[QuickLook.Hwp] Loaded " +
-                                    $"{message.pageCount ?? 0} pages with " +
-                                    $"{message.renderer ?? "unknown"} in " +
-                                    $"{message.elapsedMs ?? 0:0} ms"
-                                );
-
+                                StopLoadTimer();
+                                _document?.Dispose();
+                                Debug.WriteLine($"[QuickLook.Hwp] Loaded {message.pageCount} pages " +
+                                                $"with {message.renderer} in {message.elapsedMs:0} ms");
                                 context.IsBusy = false;
                                 break;
 
                             case "render-fallback":
-                                Debug.WriteLine(
-                                    $"[QuickLook.Hwp] Canvas2D fallback to SVG, " +
-                                    $"page={message.pageIndex?.ToString() ?? "n/a"}, " +
-                                    $"reason={message.reason ?? "unknown"}"
-                                );
+                                Debug.WriteLine($"[QuickLook.Hwp] SVG fallback, page={message.pageIndex}, " +
+                                                $"reason={message.reason}");
                                 break;
 
+                            case "init-failed":
                             case "load-failed":
                             case "render-failed":
-                                Debug.WriteLine(
-                                    $"[QuickLook.Hwp] {message.type}, " +
-                                    $"page={message.pageIndex?.ToString() ?? "n/a"}, " +
-                                    $"error={message.error ?? "unknown"}"
-                                );
-
+                                // The web viewer displays the error, including individual page errors.
+                                Debug.WriteLine($"[QuickLook.Hwp] {message.type}, page={message.pageIndex}, " +
+                                                $"error={message.error}");
+                                StopLoadTimer();
+                                _document?.Dispose();
                                 context.IsBusy = false;
                                 break;
                         }
                     };
 
-                    viewer.CoreWebView2.SetVirtualHostNameToFolderMapping(
-                        appHost,
-                        SharedWebRoot.Value,
-                        CoreWebView2HostResourceAccessKind.Allow
-                    );
+                    core.SetVirtualHostNameToFolderMapping(
+                        ViewerAssets.Host, await rootTask, CoreWebView2HostResourceAccessKind.Deny);
 
-                    viewer.CoreWebView2.AddWebResourceRequestedFilter(
-                        $"https://{hwpHost}/*",
-                        CoreWebView2WebResourceContext.All
-                    );
-
-                    viewer.CoreWebView2.WebResourceRequested += (_, e) =>
+                    core.AddWebResourceRequestedFilter(
+                        $"https://{hwpHost}/*", CoreWebView2WebResourceContext.All);
+                    core.WebResourceRequested += (_, e) =>
                     {
-                        if (!ReferenceEquals(_viewer, viewer))
-                        {
+                        if (!IsCurrent() || e.Request.Uri != hwpUrl)
                             return;
-                        }
 
-                        var uri = new Uri(e.Request.Uri);
-
-                        if (!uri.Host.Equals(
-                                hwpHost,
-                                StringComparison.OrdinalIgnoreCase
-                            ) ||
-                            !uri.AbsolutePath.Equals(
-                                "/__current_hwp__",
-                                StringComparison.OrdinalIgnoreCase
-                            ))
+                        try
                         {
-                            return;
+                            _document.Respond(environment, e, path);
                         }
-
-                        const string responseHeaders =
-                            "Access-Control-Allow-Origin: https://app\r\n" +
-                            "Access-Control-Allow-Methods: GET, OPTIONS\r\n" +
-                            "Access-Control-Allow-Headers: *\r\n" +
-                            "Cache-Control: no-store, no-cache, must-revalidate\r\n" +
-                            "Pragma: no-cache\r\n" +
-                            "Expires: 0\r\n";
-
-                        if (e.Request.Method.Equals(
-                                "OPTIONS",
-                                StringComparison.OrdinalIgnoreCase
-                            ))
+                        catch (Exception ex)
                         {
-                            e.Response =
-                                viewer.CoreWebView2.Environment
-                                    .CreateWebResourceResponse(
-                                        Stream.Null,
-                                        204,
-                                        "No Content",
-                                        responseHeaders +
-                                        "Content-Type: application/octet-stream\r\n"
-                                    );
-
-                            return;
-                        }
-
-                        if (!File.Exists(path))
-                        {
-                            e.Response =
-                                viewer.CoreWebView2.Environment
-                                    .CreateWebResourceResponse(
-                                        Stream.Null,
-                                        404,
-                                        "Not Found",
-                                        responseHeaders +
-                                        "Content-Type: text/plain\r\n"
-                                    );
-
-                            return;
-                        }
-
-                        var stream = new FileStream(
-                            path,
-                            FileMode.Open,
-                            FileAccess.Read,
-                            FileShare.ReadWrite | FileShare.Delete
-                        );
-
-                        e.Response =
-                            viewer.CoreWebView2.Environment
-                                .CreateWebResourceResponse(
-                                    stream,
-                                    200,
-                                    "OK",
-                                    responseHeaders +
-                                    "Content-Type: application/octet-stream\r\n"
-                                );
-                    };
-
-                    viewer.CoreWebView2.NavigationCompleted += (_, e) =>
-                    {
-                        if (!ReferenceEquals(_viewer, viewer))
-                        {
-                            return;
-                        }
-
-                        if (!e.IsSuccess)
-                        {
-                            Debug.WriteLine(
-                                $"[QuickLook.Hwp] Navigation failed: " +
-                                $"{e.WebErrorStatus}"
-                            );
-
-                            context.IsBusy = false;
+                            Fail("문서 데이터를 전달하지 못했습니다.", ex);
                         }
                     };
 
-                    viewer.CoreWebView2.Navigate(
-                        $"https://{appHost}/index.html"
-                    );
+                    core.NavigationCompleted += (_, e) =>
+                    {
+                        if (IsCurrent() && !e.IsSuccess)
+                            Fail($"미리보기 화면을 열지 못했습니다. ({e.WebErrorStatus})");
+                    };
+
+                    core.ProcessFailed += (_, e) =>
+                    {
+                        if (!IsCurrent())
+                            return;
+
+                        if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.BrowserProcessExited)
+                        {
+                            if (ReferenceEquals(_environmentTask, environmentTask))
+                                _environmentTask = null;
+                        }
+                        else if (e.ProcessFailedKind != CoreWebView2ProcessFailedKind.RenderProcessExited)
+                            return;
+
+                        Fail("미리보기 프로세스가 종료되었습니다. 문서를 다시 열어 주세요.");
+                    };
+
+                    core.Navigate($"https://{ViewerAssets.Host}/index.html");
                 }
                 catch (Exception ex)
                 {
-                    context.IsBusy = false;
-                    Debug.WriteLine($"[QuickLook.Hwp] View failed: {ex}");
+                    Fail("미리보기를 초기화하지 못했습니다. WebView2와 플러그인 설치 상태를 확인해 주세요.", ex);
                 }
             });
         }
 
-        public void Cleanup()
+        private void StopLoadTimer()
         {
-            var viewer = _viewer;
-            _viewer = null;
-
-            if (viewer == null)
-            {
-                return;
-            }
-
-            var dispatcher =
-                Application.Current?.Dispatcher ??
-                viewer.Dispatcher;
-
-            if (dispatcher.CheckAccess())
-            {
-                viewer.Dispose();
-            }
-            else
-            {
-                dispatcher.Invoke(viewer.Dispose);
-            }
+            _loadTimer?.Stop();
+            _loadTimer = null;
         }
 
-        private static string ResolveWebRoot()
+        private void DisposeViewer()
         {
-            const string pluginSubPath =
-                @"QuickLook.Plugin\QuickLook.Plugin.HwpViewer";
+            StopLoadTimer();
+            var viewer = _viewer;
+            _viewer = null;
+            viewer?.Dispose();
+            _document?.Dispose();
+        }
 
-            string appData =
-                Environment.GetFolderPath(
-                    Environment.SpecialFolder.ApplicationData
-                );
-
-            string localAppData =
-                Environment.GetFolderPath(
-                    Environment.SpecialFolder.LocalApplicationData
-                );
-
-            string[] basePaths =
+        public void Cleanup()
+        {
+            int generation = Interlocked.Increment(ref _generation);
+            var dispatcher = Application.Current?.Dispatcher ?? _viewer?.Dispatcher ?? Dispatcher.CurrentDispatcher;
+            void CleanupCurrent()
             {
-                Path.Combine(
-                    appData,
-                    @"pooi.moe\QuickLook"
-                ),
-                Path.Combine(
-                    appData,
-                    @"pooi.moe\QuickLook\UserData"
-                ),
-                Path.Combine(
-                    localAppData,
-                    @"pooi.moe\QuickLook"
-                ),
-                Path.Combine(
-                    localAppData,
-                    @"Packages\21090PaddyXu.QuickLook_egxr34yet59cg\" +
-                    @"LocalCache\Roaming\pooi.moe\QuickLook"
-                )
-            };
-
-            foreach (string basePath in basePaths)
-            {
-                if (!Directory.Exists(basePath))
-                {
-                    continue;
-                }
-
-                string webRoot =
-                    Path.Combine(basePath, pluginSubPath);
-
-                if (Directory.Exists(webRoot))
-                {
-                    return webRoot;
-                }
+                if (generation == Volatile.Read(ref _generation))
+                    DisposeViewer();
             }
 
-            throw new DirectoryNotFoundException(
-                "QuickLook HWP plugin web root was not found."
-            );
+            if (dispatcher.CheckAccess())
+                CleanupCurrent();
+            else
+                dispatcher.InvokeAsync(CleanupCurrent);
         }
     }
 }
